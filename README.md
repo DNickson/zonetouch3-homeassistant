@@ -18,7 +18,8 @@ network — no cloud, no extra hardware.
 ## Installation
 
 1. Add this repository to HACS as a custom repository (type: integration) and
-   install it, or copy the files into `custom_components/zonetouch3/`.
+   install it, or copy the `custom_components/zonetouch3` folder into the
+   `custom_components` folder of your Home Assistant configuration.
 2. Restart Home Assistant.
 3. Go to **Settings → Devices & Services → Add Integration** and search for
    **ZoneTouch 3**.
