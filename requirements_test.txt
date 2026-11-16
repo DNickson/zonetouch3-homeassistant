@@ -1,0 +1,3 @@
+# Brings in Home Assistant and its pytest fixtures. Without it only the
+# protocol tests (tests/test_protocol.py) run.
+pytest-homeassistant-custom-component

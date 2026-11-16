@@ -18,15 +18,19 @@ Implements the "ZoneTouch 3 Communication Protocol V1.0":
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 import logging
-from typing import Callable
+import time
 
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PORT = 7030
 DEFAULT_TIMEOUT = 5.0
+# Zone names rarely change, so they are only re-read this often (seconds) to
+# keep the number of requests sent to the console down.
+NAMES_REFRESH_INTERVAL = 300.0
 
 HEADER = b"\x55\x55\x55\xaa"
 ADDRESS_CONTROL = b"\x80\xb0"
@@ -54,6 +58,15 @@ _INFO_INSTALLER_PHONE = (46, 12)
 _INFO_CONSOLE_TEMP = (58, 2)  # value is temperature * 10 + 500
 _INFO_FIRMWARE_VERSION = (69, 7)
 _INFO_CONSOLE_VERSION = (85, 7)
+
+# Temperatures are sent as temperature * 10 + 500.
+_TEMP_OFFSET = 500
+# Group status bytes 5-6 hold this when the zone has no temperature sensor.
+_ZONE_TEMP_NO_SENSOR = 500
+
+RESPONSE_GROUP_STATUS = "group_status"
+RESPONSE_GROUP_NAMES = "group_names"
+RESPONSE_SYSTEM_INFO = "system_info"
 
 _MAX_DATA_LENGTH = 4096
 _MAX_HEADER_SEARCH = 256
@@ -100,6 +113,7 @@ class ZoneStatus:
     turbo_supported: bool
     spill_active: bool
     name: str = ""
+    temperature: float | None = None  # None when the zone has no sensor
 
     @property
     def is_on(self) -> bool:
@@ -200,7 +214,11 @@ def _is_system_info(msg_type: int, data: bytes) -> bool:
 
 
 class _FrameReader:
-    """Reads bytes from a stream, removing stuffed 0x00 bytes on the fly."""
+    """Reads a frame body from a stream, removing stuffed 0x00 bytes on the fly.
+
+    ``raw`` collects the body exactly as transmitted (stuffed bytes included)
+    because that is what the device calculates the CRC over.
+    """
 
     def __init__(self, reader: asyncio.StreamReader) -> None:
         self._reader = reader
@@ -220,6 +238,22 @@ class _FrameReader:
             out.append(byte)
         return bytes(out)
 
+    async def read_crc(self) -> bytes:
+        """Read the two CRC bytes that follow the body.
+
+        The CRC is not byte-stuffed, so it must not go through ``read``: a
+        body ending in 0x55 bytes would otherwise swallow a CRC byte. A body
+        that ends in exactly three 0x55 bytes is still owed its stuffed 0x00,
+        which is part of the body (and of ``raw``), not of the CRC.
+        """
+        crc = bytearray(await self._reader.readexactly(1))
+        if self._run == 3 and crc[0] == 0x00:
+            self.raw.append(crc[0])
+            crc = bytearray(await self._reader.readexactly(1))
+        self._run = 0
+        crc.extend(await self._reader.readexactly(1))
+        return bytes(crc)
+
 
 async def _read_frame(reader: asyncio.StreamReader) -> tuple[bytes, int, bytes]:
     """Read one frame and return (address, message type, unstuffed data)."""
@@ -238,8 +272,8 @@ async def _read_frame(reader: asyncio.StreamReader) -> tuple[bytes, int, bytes]:
         raise ZoneTouch3ProtocolError(f"Implausible data length {length}")
 
     data = await frame.read(length)
-    raw_body = bytes(frame.raw)  # body as transmitted, before the CRC
-    crc = await frame.read(2)
+    crc = await frame.read_crc()
+    raw_body = bytes(frame.raw)  # body as transmitted, without the CRC
 
     # The spec text says the CRC excludes stuffed bytes, but the spec's own
     # example includes them. Accept either.
@@ -275,10 +309,14 @@ def _parse_group_status(data: bytes) -> dict[int, ZoneStatus]:
 
     if total == 0:
         return {}
-    if plausible(field_a, field_b):  # documented order: count, length
-        count, each_length = field_a, field_b
-    elif plausible(field_b, field_a):  # order seen from real firmware
+    # The order real firmware uses is tried first: when both orderings fit
+    # the payload size (e.g. five zones of eight bytes also divides into
+    # eight records of five), unlucky data could otherwise pass the check
+    # under the documented order and be parsed as the wrong zones.
+    if plausible(field_b, field_a):  # order seen from real firmware
         count, each_length = field_b, field_a
+    elif plausible(field_a, field_b):  # documented order: count, length
+        count, each_length = field_a, field_b
     else:
         raise ZoneTouch3ProtocolError(
             f"Cannot interpret group status message: {data.hex()}"
@@ -300,9 +338,25 @@ def _parse_group_status(data: bytes) -> dict[int, ZoneStatus]:
             percentage=group[1] & 0x7F,
             turbo_supported=bool(group[6] >> 7) if each_length >= 7 else False,
             spill_active=bool((group[6] >> 1) & 1) if each_length >= 7 else False,
+            temperature=_zone_temperature(group),
         )
         offset += each_length
     return zones
+
+
+def _zone_temperature(group: bytes) -> float | None:
+    """Temperature from bytes 5-6 of a group status record, if there is one.
+
+    These bytes are not in the spec. On a system without zone sensors every
+    zone reports 500; the scaling is assumed to match the console
+    temperature in the system information message.
+    """
+    if len(group) < 6:
+        return None
+    raw = int.from_bytes(group[4:6], "big")
+    if raw in (0, _ZONE_TEMP_NO_SENSOR):
+        return None
+    return (raw - _TEMP_OFFSET) / 10
 
 
 def _decode_text(raw: bytes) -> str:
@@ -340,42 +394,103 @@ def _parse_system_info(data: bytes) -> SystemInfo:
         installer_phone=text(*_INFO_INSTALLER_PHONE),
         firmware_version=text(*_INFO_FIRMWARE_VERSION),
         console_version=text(*_INFO_CONSOLE_VERSION),
-        temperature=(raw_temp - 500) / 10 if raw_temp else None,
+        temperature=(raw_temp - _TEMP_OFFSET) / 10 if raw_temp else None,
     )
+
+
+def redact_system_info(data: bytes) -> bytes:
+    """Blank the identifying text fields of a raw system information message.
+
+    Used when the raw message is exported for debugging. Only the fields this
+    module knows about are blanked; the rest of the message is undocumented.
+    """
+    out = bytearray(data)
+    for offset, length in (
+        _INFO_SYSTEM_ID,
+        _INFO_SYSTEM_NAME,
+        _INFO_INSTALLER,
+        _INFO_INSTALLER_PHONE,
+    ):
+        end = min(offset + length, len(out))
+        if end > offset:
+            out[offset:end] = b"*" * (end - offset)
+    return bytes(out)
 
 
 class ZoneTouch3Client:
     """Client that opens a short-lived TCP connection per operation."""
 
     def __init__(
-        self, host: str, port: int = DEFAULT_PORT, timeout: float = DEFAULT_TIMEOUT
+        self,
+        host: str,
+        port: int = DEFAULT_PORT,
+        timeout: float = DEFAULT_TIMEOUT,
+        names_refresh_interval: float = NAMES_REFRESH_INTERVAL,
     ) -> None:
         self._host = host
         self._port = port
         self._timeout = timeout
         self._lock = asyncio.Lock()
+        self._names_refresh_interval = names_refresh_interval
+        self._names: dict[int, str] = {}
+        self._names_zones: frozenset[int] | None = None  # zones the names are for
+        self._names_expire = 0.0
+        # Data section of the most recent response of each kind, for debugging.
+        self.last_responses: dict[str, bytes] = {}
 
     async def async_get_state(self) -> ZoneTouchState:
-        """Fetch zone status, zone names and system information."""
+        """Fetch zone status and system information, plus zone names if due.
+
+        Zone names are cached and only re-read when the set of zones changes
+        or the cache is older than the refresh interval: the console stops
+        responding when it is sent too many requests, and names rarely change.
+        """
         async with self._lock:
             reader, writer = await self._open()
             try:
                 zones = _parse_group_status(
-                    await self._exchange(reader, writer, _STATUS_REQUEST, _is_group_status)
+                    await self._exchange(
+                        reader,
+                        writer,
+                        _STATUS_REQUEST,
+                        _is_group_status,
+                        RESPONSE_GROUP_STATUS,
+                    )
                 )
-                names = _parse_group_names(
-                    await self._exchange(reader, writer, _NAMES_REQUEST, _is_group_names)
-                )
+                if self._names_due(zones):
+                    self._names = _parse_group_names(
+                        await self._exchange(
+                            reader,
+                            writer,
+                            _NAMES_REQUEST,
+                            _is_group_names,
+                            RESPONSE_GROUP_NAMES,
+                        )
+                    )
+                    self._names_zones = frozenset(zones)
+                    self._names_expire = time.monotonic() + self._names_refresh_interval
                 system = _parse_system_info(
-                    await self._exchange(reader, writer, _INFO_REQUEST, _is_system_info)
+                    await self._exchange(
+                        reader,
+                        writer,
+                        _INFO_REQUEST,
+                        _is_system_info,
+                        RESPONSE_SYSTEM_INFO,
+                    )
                 )
             finally:
                 await self._close(writer)
 
-        for number, name in names.items():
+        for number, name in self._names.items():
             if number in zones:
                 zones[number].name = name
         return ZoneTouchState(system=system, zones=zones)
+
+    def _names_due(self, zones: dict[int, ZoneStatus]) -> bool:
+        return (
+            self._names_zones != frozenset(zones)
+            or time.monotonic() >= self._names_expire
+        )
 
     async def async_set_zone(
         self,
@@ -396,7 +511,13 @@ class ZoneTouch3Client:
             reader, writer = await self._open()
             try:
                 return _parse_group_status(
-                    await self._exchange(reader, writer, request, _is_group_status)
+                    await self._exchange(
+                        reader,
+                        writer,
+                        request,
+                        _is_group_status,
+                        RESPONSE_GROUP_STATUS,
+                    )
                 )
             finally:
                 await self._close(writer)
@@ -411,11 +532,14 @@ class ZoneTouch3Client:
                 f"Could not connect to {self._host}:{self._port}: {err}"
             ) from err
 
-    @staticmethod
-    async def _close(writer: asyncio.StreamWriter) -> None:
+    async def _close(self, writer: asyncio.StreamWriter) -> None:
+        # Bounded, because this runs while holding the lock: a close that
+        # never completes would otherwise block every later poll and command.
         try:
             writer.close()
-            await writer.wait_closed()
+            await asyncio.wait_for(writer.wait_closed(), self._timeout)
+        except TimeoutError:
+            writer.transport.abort()
         except OSError:
             pass
 
@@ -425,6 +549,7 @@ class ZoneTouch3Client:
         writer: asyncio.StreamWriter,
         request: bytes,
         matches: Callable[[int, bytes], bool],
+        kind: str,
     ) -> bytes:
         """Send a request and return the data of the first matching response.
 
@@ -444,6 +569,7 @@ class ZoneTouch3Client:
                     "Received frame type 0x%02X data=%s", msg_type, data.hex()
                 )
                 if matches(msg_type, data):
+                    self.last_responses[kind] = data
                     return data
                 skipped.append(f"type=0x{msg_type:02X} data={data.hex()}")
             raise ZoneTouch3ProtocolError(
