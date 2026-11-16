@@ -10,11 +10,21 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ZoneTouch3ConfigEntry, ZoneTouch3Coordinator
-from .entity import ZoneTouch3Entity
+from .entity import ZoneTouch3Entity, zone_name
 from .zonetouch3 import PowerCommand, PowerState, ZoneStatus, ZoneTouch3Error
 
 PRESET_TURBO = "turbo"
 PERCENTAGE_STEP = 5  # the console adjusts the open percentage in 5% steps
+
+
+def _snap_percentage(percentage: int) -> int:
+    """Round a non-zero percentage to the console's steps.
+
+    Service calls can ask for any value (e.g. 33%). Anything above zero stays
+    at least one step open rather than being rounded down to closed.
+    """
+    snapped = PERCENTAGE_STEP * round(percentage / PERCENTAGE_STEP)
+    return min(100, max(PERCENTAGE_STEP, snapped))
 
 
 async def async_setup_entry(
@@ -60,10 +70,7 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
 
     @property
     def name(self) -> str:
-        zone = self._zone
-        if zone is not None and zone.name:
-            return zone.name
-        return f"Zone {self._zone_number + 1}"
+        return zone_name(self.coordinator, self._zone_number)
 
     @property
     def is_on(self) -> bool | None:
@@ -112,7 +119,9 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
         if percentage == 0:
             await self._async_control(power=PowerCommand.OFF)
         else:
-            await self._async_control(power=PowerCommand.ON, percentage=percentage)
+            await self._async_control(
+                power=PowerCommand.ON, percentage=_snap_percentage(percentage)
+            )
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set the zone to turbo."""

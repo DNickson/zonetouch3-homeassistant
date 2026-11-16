@@ -64,7 +64,10 @@ class ZoneTouch3ConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 if state.system.system_id:
                     await self.async_set_unique_id(state.system.system_id)
-                    self._abort_if_unique_id_configured()
+                    # Adding a console that is already set up at a different
+                    # address (e.g. after its IP changed) moves the existing
+                    # entry to the new address instead of leaving it stale.
+                    self._abort_if_unique_id_configured(updates=user_input)
                 return self.async_create_entry(
                     title=state.system.name or MODEL, data=user_input
                 )

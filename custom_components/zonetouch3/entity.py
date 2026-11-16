@@ -9,6 +9,14 @@ from .const import DOMAIN, MANUFACTURER, MODEL
 from .coordinator import ZoneTouch3Coordinator
 
 
+def zone_name(coordinator: ZoneTouch3Coordinator, zone_number: int) -> str:
+    """Name of a zone as set on the console, or "Zone N" if it has none."""
+    zone = coordinator.data.zones.get(zone_number)
+    if zone is not None and zone.name:
+        return zone.name
+    return f"Zone {zone_number + 1}"
+
+
 class ZoneTouch3Entity(CoordinatorEntity[ZoneTouch3Coordinator]):
     """Common device registration for all ZoneTouch 3 entities."""
 

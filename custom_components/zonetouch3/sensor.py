@@ -1,4 +1,4 @@
-"""Sensors for the Polyaire ZoneTouch 3: console temperature and system info."""
+"""Sensors for the Polyaire ZoneTouch 3: temperatures and system info."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ZoneTouch3ConfigEntry, ZoneTouch3Coordinator
-from .entity import ZoneTouch3Entity
+from .entity import ZoneTouch3Entity, zone_name
 from .zonetouch3 import ZoneTouchState
 
 
@@ -76,9 +76,16 @@ async def async_setup_entry(
 ) -> None:
     """Set up the ZoneTouch 3 sensors."""
     coordinator = entry.runtime_data
-    async_add_entities(
+    entities: list[SensorEntity] = [
         ZoneTouch3Sensor(coordinator, description) for description in SENSORS
+    ]
+    # Only zones that have a temperature sensor fitted report a temperature.
+    entities.extend(
+        ZoneTouch3ZoneTemperatureSensor(coordinator, number)
+        for number, zone in sorted(coordinator.data.zones.items())
+        if zone.temperature is not None
     )
+    async_add_entities(entities)
 
 
 class ZoneTouch3Sensor(ZoneTouch3Entity, SensorEntity):
@@ -98,3 +105,26 @@ class ZoneTouch3Sensor(ZoneTouch3Entity, SensorEntity):
     @property
     def native_value(self) -> float | str | None:
         return self.entity_description.value_fn(self.coordinator.data)
+
+
+class ZoneTouch3ZoneTemperatureSensor(ZoneTouch3Entity, SensorEntity):
+    """Temperature reported by a zone's own sensor."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: ZoneTouch3Coordinator, zone_number: int) -> None:
+        super().__init__(coordinator)
+        self._zone_number = zone_number
+        self._attr_unique_id = f"{self._device_id}_zone_{zone_number}_temperature"
+
+    @property
+    def name(self) -> str:
+        return f"{zone_name(self.coordinator, self._zone_number)} temperature"
+
+    @property
+    def native_value(self) -> float | None:
+        zone = self.coordinator.data.zones.get(self._zone_number)
+        return zone.temperature if zone is not None else None
