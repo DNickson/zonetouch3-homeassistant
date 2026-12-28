@@ -17,11 +17,14 @@ from homeassistant.const import (
     CONF_HOST,
     CONF_PORT,
     EVENT_HOMEASSISTANT_STOP,
+    EVENT_STATE_CHANGED,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    async_capture_events,
 )
 
 from custom_components.zonetouch3.const import DOMAIN
@@ -89,6 +92,7 @@ async def test_setup_creates_entities(hass: HomeAssistant, console: FakeConsole)
     assert living.state == "on"
     assert living.attributes["percentage"] == 50
     assert living.attributes["percentage_step"] == 5
+    assert living.attributes["damper_position"] == 0
 
     assert hass.states.get("sensor.test_house_temperature").state == "23.5"
     assert hass.states.get("sensor.test_house_firmware_version").state == "2.0.0.2"
@@ -132,6 +136,52 @@ async def test_turn_off_and_on(hass: HomeAssistant, console: FakeConsole) -> Non
 
     await hass.services.async_call("fan", "turn_off", entity, blocking=True)
     assert hass.states.get("fan.test_house_living").state == "off"
+
+
+async def test_quick_presses_build_on_each_other(
+    hass: HomeAssistant, console: FakeConsole
+) -> None:
+    """A dashboard button that steps the percentage starts from the state."""
+    entity_id = "fan.test_house_living"
+    entry = await setup_entry(hass)
+    await entry.runtime_data.client._disconnect()
+    console.gate = asyncio.Event()  # the console takes its time
+
+    async def press() -> None:
+        percentage = hass.states.get(entity_id).attributes["percentage"]
+        await set_percentage(hass, entity_id, percentage - 10)
+
+    presses = []
+    for expected in (40, 30, 20):
+        presses.append(hass.async_create_task(press()))
+        await asyncio.sleep(0)
+        assert hass.states.get(entity_id).attributes["percentage"] == expected
+    changes = async_capture_events(hass, EVENT_STATE_CHANGED)
+    console.gate.set()
+    await asyncio.gather(*presses)
+    await hass.async_block_till_done()
+
+    assert [control[10] for control in console.controls] == [40, 30, 20]
+    assert hass.states.get(entity_id).attributes["percentage"] == 20
+    # The replies to the earlier presses do not show.
+    assert {
+        change.data["new_state"].attributes["percentage"]
+        for change in changes
+        if change.data["entity_id"] == entity_id
+    } <= {20}
+
+
+async def test_failed_command_is_reported_and_undone(
+    hass: HomeAssistant, console: FakeConsole
+) -> None:
+    entry = await setup_entry(hass)
+    await entry.runtime_data.client._disconnect()
+    console.refuse = 2
+
+    with pytest.raises(HomeAssistantError, match="Failed to control zone Living"):
+        await set_percentage(hass, "fan.test_house_living", 20)
+    state = hass.states.get("fan.test_house_living")
+    assert (state.state, state.attributes["percentage"]) == ("on", 50)
 
 
 async def test_turbo(hass: HomeAssistant, console: FakeConsole) -> None:
@@ -194,9 +244,30 @@ async def test_changes_on_the_console_show_without_a_poll(
     living = hass.states.get("fan.test_house_living")
     assert living.name == "Test House Living"
     assert living.attributes["percentage"] == 80
+    assert living.attributes["damper_position"] == 65
     assert hass.states.get("sensor.test_house_temperature").state == "18.4"
     # Pushes must not keep postponing the poll.
     assert entry.runtime_data._unsub_refresh is next_poll
+
+
+async def test_new_zones_and_sensors_are_added(
+    hass: HomeAssistant, console: FakeConsole
+) -> None:
+    entry = await setup_entry(hass)
+    console.zones.append({"number": 5})
+    console.names[5] = "Garage"
+    console.zones[0]["raw_temp"] = 705
+
+    # A push alone does not carry the name the entity should get.
+    console.push(console._status())
+    await asyncio.sleep(0.01)
+    assert len(hass.states.async_entity_ids("fan")) == 5
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get("fan.test_house_garage").state == "on"
+    assert hass.states.get("sensor.test_house_living_temperature").state == "20.5"
+    assert len(hass.states.async_entity_ids("fan")) == 6
 
 
 async def test_connection_is_closed_on_unload_and_on_stop(

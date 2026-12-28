@@ -12,7 +12,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import EntityCategory, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ZoneTouch3ConfigEntry, ZoneTouch3Coordinator
@@ -76,16 +76,27 @@ async def async_setup_entry(
 ) -> None:
     """Set up the ZoneTouch 3 sensors."""
     coordinator = entry.runtime_data
-    entities: list[SensorEntity] = [
+    async_add_entities(
         ZoneTouch3Sensor(coordinator, description) for description in SENSORS
-    ]
-    # Only zones that have a temperature sensor fitted report a temperature.
-    entities.extend(
-        ZoneTouch3ZoneTemperatureSensor(coordinator, number)
-        for number, zone in sorted(coordinator.data.zones.items())
-        if zone.temperature is not None
     )
-    async_add_entities(entities)
+    known: set[int] = set()
+
+    @callback
+    def add_new_zone_temperatures() -> None:
+        # Only zones that have a temperature sensor fitted report a temperature.
+        new = {
+            number
+            for number, zone in coordinator.data.zones.items()
+            if zone.temperature is not None
+        } - known
+        if new:
+            known.update(new)
+            async_add_entities(
+                ZoneTouch3ZoneTemperatureSensor(coordinator, n) for n in sorted(new)
+            )
+
+    add_new_zone_temperatures()
+    entry.async_on_unload(coordinator.async_add_listener(add_new_zone_temperatures))
 
 
 class ZoneTouch3Sensor(ZoneTouch3Entity, SensorEntity):

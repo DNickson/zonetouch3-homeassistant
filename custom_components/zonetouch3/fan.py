@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -13,8 +14,18 @@ from .coordinator import ZoneTouch3ConfigEntry, ZoneTouch3Coordinator
 from .entity import ZoneTouch3Entity, zone_name
 from .zonetouch3 import PowerCommand, PowerState, ZoneStatus, ZoneTouch3Error
 
+# Commands to a zone may overlap: the client sends them one at a time, and an
+# entity shows the result of the last one from the moment it is given.
+PARALLEL_UPDATES = 0
+
 PRESET_TURBO = "turbo"
 PERCENTAGE_STEP = 5  # the console adjusts the open percentage in 5% steps
+
+_RESULTING_STATE = {
+    PowerCommand.OFF: PowerState.OFF,
+    PowerCommand.ON: PowerState.ON,
+    PowerCommand.TURBO: PowerState.TURBO,
+}
 
 
 def _snap_percentage(percentage: int) -> int:
@@ -34,9 +45,17 @@ async def async_setup_entry(
 ) -> None:
     """Create one fan per zone reported by the device."""
     coordinator = entry.runtime_data
-    async_add_entities(
-        ZoneTouch3Fan(coordinator, number) for number in sorted(coordinator.data.zones)
-    )
+    known: set[int] = set()
+
+    @callback
+    def add_new_zones() -> None:
+        new = coordinator.data.zones.keys() - known
+        if new:
+            known.update(new)
+            async_add_entities(ZoneTouch3Fan(coordinator, n) for n in sorted(new))
+
+    add_new_zones()
+    entry.async_on_unload(coordinator.async_add_listener(add_new_zones))
 
 
 class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
@@ -48,6 +67,8 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
     def __init__(self, coordinator: ZoneTouch3Coordinator, zone_number: int) -> None:
         super().__init__(coordinator)
         self._zone_number = zone_number
+        # What the last command asked for, until the console has answered it.
+        self._pending: dict[str, Any] | None = None
         self._attr_unique_id = f"{self._device_id}_zone_{zone_number}"
 
         features = (
@@ -62,7 +83,10 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
 
     @property
     def _zone(self) -> ZoneStatus | None:
-        return self.coordinator.data.zones.get(self._zone_number)
+        zone = self.coordinator.data.zones.get(self._zone_number)
+        if zone is not None and self._pending is not None:
+            return replace(zone, **self._pending)
+        return zone
 
     @property
     def available(self) -> bool:
@@ -94,7 +118,11 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
         zone = self._zone
         if zone is None:
             return None
-        return {"zone_number": self._zone_number, "spill_active": zone.spill_active}
+        return {
+            "zone_number": self._zone_number,
+            "spill_active": zone.spill_active,
+            "damper_position": zone.position,
+        }
 
     async def async_turn_on(
         self,
@@ -129,8 +157,19 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
             await self._async_control(power=PowerCommand.TURBO)
 
     async def _async_control(
-        self, power: PowerCommand = PowerCommand.KEEP, percentage: int | None = None
+        self, power: PowerCommand, percentage: int | None = None
     ) -> None:
+        # Show the result right away. Buttons that step the percentage work it
+        # out from the current state, so with several quick presses each one
+        # has to see the result of the one before.
+        pending: dict[str, Any] = {"power": _RESULTING_STATE[power]}
+        if percentage is not None:
+            pending["percentage"] = percentage
+        elif self._pending is not None and "percentage" in self._pending:
+            pending["percentage"] = self._pending["percentage"]
+        self._pending = pending
+        self.async_write_ha_state()
+
         try:
             zones = await self.coordinator.client.async_set_zone(
                 self._zone_number, power=power, percentage=percentage
@@ -139,4 +178,9 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
             raise HomeAssistantError(
                 f"Failed to control zone {self.name}: {err}"
             ) from err
+        finally:
+            # A newer command keeps its own result on display.
+            if self._pending is pending:
+                self._pending = None
+            self.async_write_ha_state()
         self.coordinator.apply_zone_statuses(zones)
