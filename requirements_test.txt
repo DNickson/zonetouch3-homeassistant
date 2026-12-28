@@ -1,3 +1,9 @@
 # Brings in Home Assistant and its pytest fixtures. Without it only the
 # protocol tests (tests/test_protocol.py) run.
-pytest-homeassistant-custom-component
+#
+# The constraints are the versions this Home Assistant release is made with;
+# without them pip picks newer ones that its fixtures do not work with. Update
+# both lines together: each release of the plugin is for one version of Home
+# Assistant (see "homeassistant" in the output of "pip list").
+-c https://raw.githubusercontent.com/home-assistant/core/2026.10.4/homeassistant/package_constraints.txt
+pytest-homeassistant-custom-component==0.13.375
