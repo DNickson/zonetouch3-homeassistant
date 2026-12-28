@@ -12,7 +12,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ZoneTouch3ConfigEntry, ZoneTouch3Coordinator
 from .entity import ZoneTouch3Entity, zone_name
-from .zonetouch3 import PowerCommand, PowerState, ZoneStatus, ZoneTouch3Error
+from .zonetouch3 import (
+    RESULTING_POWER,
+    PowerCommand,
+    PowerState,
+    ZoneStatus,
+    ZoneTouch3Error,
+)
 
 # Commands to a zone may overlap: the client sends them one at a time, and an
 # entity shows the result of the last one from the moment it is given.
@@ -20,12 +26,6 @@ PARALLEL_UPDATES = 0
 
 PRESET_TURBO = "turbo"
 PERCENTAGE_STEP = 5  # the console adjusts the open percentage in 5% steps
-
-_RESULTING_STATE = {
-    PowerCommand.OFF: PowerState.OFF,
-    PowerCommand.ON: PowerState.ON,
-    PowerCommand.TURBO: PowerState.TURBO,
-}
 
 
 def _snap_percentage(percentage: int) -> int:
@@ -162,7 +162,7 @@ class ZoneTouch3Fan(ZoneTouch3Entity, FanEntity):
         # Show the result right away. Buttons that step the percentage work it
         # out from the current state, so with several quick presses each one
         # has to see the result of the one before.
-        pending: dict[str, Any] = {"power": _RESULTING_STATE[power]}
+        pending: dict[str, Any] = {"power": RESULTING_POWER[power]}
         if percentage is not None:
             pending["percentage"] = percentage
         elif self._pending is not None and "percentage" in self._pending:

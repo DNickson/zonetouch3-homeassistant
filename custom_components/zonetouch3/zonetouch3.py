@@ -15,7 +15,8 @@ Implements the "ZoneTouch 3 Communication Protocol V1.0":
   field offsets below were reverse engineered from captures.
 - The console sends its replies to every connected client, not only to the one
   that asked, and sends some messages on its own: group status when a zone
-  changes and console temperature (0x2B, not documented) when it changes.
+  changes and console temperature (0x2B, not documented) when it changes. After
+  a group control message the group status therefore arrives twice.
 """
 
 from __future__ import annotations
@@ -108,6 +109,14 @@ class PowerState(IntEnum):
     OFF = 0b00
     ON = 0b01
     TURBO = 0b11
+
+
+# What a zone's power is after a command; the others depend on what it was.
+RESULTING_POWER = {
+    PowerCommand.OFF: PowerState.OFF,
+    PowerCommand.ON: PowerState.ON,
+    PowerCommand.TURBO: PowerState.TURBO,
+}
 
 
 @dataclass
@@ -684,8 +693,31 @@ class ZoneTouch3Client:
             ADDRESS_CONTROL, TYPE_CONTROL, _group_control_data(zone, power, percentage)
         )
 
+        # The console sends the status twice after each command, so the first
+        # one to arrive now can still be about the previous command. Wait for
+        # one that shows what was asked for.
+        def is_carried_out(msg_type: int, data: bytes) -> bool:
+            if not _is_group_status(msg_type, data):
+                return False
+            try:
+                status = _parse_group_status(data).get(zone)
+            except ZoneTouch3ProtocolError:
+                return False
+            return (
+                status is not None
+                and status.power is RESULTING_POWER.get(power, status.power)
+                and percentage in (None, status.percentage)
+            )
+
+        matches = is_carried_out
+
         async def control(connection: _Connection) -> dict[int, ZoneStatus]:
-            await self._exchange(connection, request, _is_group_status)
+            nonlocal matches
+            # If that never comes, the console may have answered with something
+            # else. By the second try nothing is left of earlier commands, so
+            # then its answer counts, whatever it is.
+            current, matches = matches, _is_group_status
+            await self._exchange(connection, request, current)
             return self._latest_zones()
 
         # Sending a command again is harmless, except for the one that steps.

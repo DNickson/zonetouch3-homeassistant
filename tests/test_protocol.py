@@ -419,6 +419,32 @@ def test_set_zone(console: FakeConsole) -> None:
     assert console.connections == 1
 
 
+def test_set_zone_waits_for_the_status_after_the_command(
+    console: FakeConsole,
+) -> None:
+    """The status of the previous command, sent twice, is not the answer."""
+
+    async def run():
+        console.reply_delay = 0.01
+        client = zt.ZoneTouch3Client("console")
+        for percentage in (40, 30, 20):
+            zones = await client.async_set_zone(2, zt.PowerCommand.ON, percentage)
+            assert zones[2].percentage == percentage
+        zones = await client.async_set_zone(2, zt.PowerCommand.OFF)
+        assert not zones[2].is_on
+
+    asyncio.run(run())
+    assert len(console.controls) == 4
+
+
+def test_set_zone_when_the_console_does_something_else(console: FakeConsole) -> None:
+    console.max_percentage = 60
+    client = zt.ZoneTouch3Client("console", timeout=0.05)
+    zones = asyncio.run(client.async_set_zone(2, zt.PowerCommand.ON, 80))
+    assert zones[2].percentage == 60
+    assert len(console.controls) == 2
+
+
 @pytest.mark.parametrize(("zone", "percentage"), [(16, None), (-1, None), (0, 101)])
 def test_set_zone_validates_arguments(
     console: FakeConsole, zone: int, percentage: int | None

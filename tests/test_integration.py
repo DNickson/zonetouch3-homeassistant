@@ -146,6 +146,7 @@ async def test_quick_presses_build_on_each_other(
     entry = await setup_entry(hass)
     await entry.runtime_data.client._disconnect()
     console.gate = asyncio.Event()  # the console takes its time
+    console.reply_delay = 0.01
 
     async def press() -> None:
         percentage = hass.states.get(entity_id).attributes["percentage"]
