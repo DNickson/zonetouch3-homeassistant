@@ -8,6 +8,14 @@
           "host": "Host",
           "port": "Port"
         }
+      },
+      "reconfigure": {
+        "title": "Change the console's address",
+        "description": "Enter the current address of this ZoneTouch 3 console. The IP address is shown on the console under System Settings → WiFi Settings.",
+        "data": {
+          "host": "Host",
+          "port": "Port"
+        }
       }
     },
     "error": {
@@ -16,7 +24,9 @@
       "unknown": "Unexpected error"
     },
     "abort": {
-      "already_configured": "This ZoneTouch 3 system is already configured"
+      "already_configured": "This ZoneTouch 3 system is already configured",
+      "reconfigure_successful": "The address was updated",
+      "wrong_console": "This address belongs to a different ZoneTouch 3 system"
     }
   },
   "entity": {

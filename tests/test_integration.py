@@ -12,18 +12,34 @@ import pytest
 
 pytest.importorskip("pytest_homeassistant_custom_component")
 
-from homeassistant.config_entries import SOURCE_USER
-from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_PORT,
+    EVENT_HOMEASSISTANT_STOP,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+)
 
 from custom_components.zonetouch3.const import DOMAIN
+from custom_components.zonetouch3.coordinator import TOLERATED_MISSED_POLLS
 from custom_components.zonetouch3.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .common import SYSTEM_ID, FakeConsole, zt
+from .common import (
+    SYSTEM_ID,
+    ZONE_NAMES,
+    FakeConsole,
+    info_data,
+    status_frame,
+    temperature_frame,
+    zone_record,
+    zt,
+)
 
 USER_INPUT = {CONF_HOST: "192.0.2.10", CONF_PORT: 7030}
 
@@ -75,7 +91,7 @@ async def test_setup_creates_entities(hass: HomeAssistant, console: FakeConsole)
     assert living.attributes["percentage_step"] == 5
 
     assert hass.states.get("sensor.test_house_temperature").state == "23.5"
-    assert hass.states.get("sensor.test_house_firmware_version").state == "ZT3_316"
+    assert hass.states.get("sensor.test_house_firmware_version").state == "2.0.0.2"
 
 
 async def test_zone_temperature_sensor_only_for_zones_with_a_sensor(
@@ -118,6 +134,88 @@ async def test_turn_off_and_on(hass: HomeAssistant, console: FakeConsole) -> Non
     assert hass.states.get("fan.test_house_living").state == "off"
 
 
+async def test_turbo(hass: HomeAssistant, console: FakeConsole) -> None:
+    console.zones[0]["flags"] = 0x80
+    await setup_entry(hass)
+    await hass.services.async_call(
+        "fan",
+        "set_preset_mode",
+        {"entity_id": "fan.test_house_living", "preset_mode": "turbo"},
+        blocking=True,
+    )
+    assert console.controls[-1][8:11] == bytes((0, zt.PowerCommand.TURBO, 0xFF))
+    assert hass.states.get("fan.test_house_living").attributes["preset_mode"] == "turbo"
+
+
+async def test_missed_polls(hass: HomeAssistant, console: FakeConsole) -> None:
+    entry = await setup_entry(hass)
+    coordinator = entry.runtime_data
+    await coordinator.client._disconnect()
+
+    console.refuse = 1000
+    for _ in range(TOLERATED_MISSED_POLLS):
+        await coordinator.async_refresh()
+        assert hass.states.get("fan.test_house_living").state == "on"
+    await coordinator.async_refresh()
+    assert hass.states.get("fan.test_house_living").state == "unavailable"
+
+    console.refuse = 0
+    await coordinator.async_refresh()
+    assert hass.states.get("fan.test_house_living").state == "on"
+
+    # The count starts over.
+    await coordinator.client._disconnect()
+    console.refuse = 2
+    await coordinator.async_refresh()
+    assert hass.states.get("fan.test_house_living").state == "on"
+
+
+async def test_setup_is_retried_when_the_console_is_offline(
+    hass: HomeAssistant, console: FakeConsole
+) -> None:
+    console.refuse = 2
+    entry = MockConfigEntry(domain=DOMAIN, data=USER_INPUT, unique_id=SYSTEM_ID)
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_changes_on_the_console_show_without_a_poll(
+    hass: HomeAssistant, console: FakeConsole
+) -> None:
+    entry = await setup_entry(hass)
+    next_poll = entry.runtime_data._unsub_refresh
+    records = [zone_record(n) for n in ZONE_NAMES]
+    records[0] = zone_record(0, percentage=80, position=65)
+    console.push(status_frame(records))
+    console.push(temperature_frame(684))
+    await asyncio.sleep(0.01)
+
+    living = hass.states.get("fan.test_house_living")
+    assert living.name == "Test House Living"
+    assert living.attributes["percentage"] == 80
+    assert hass.states.get("sensor.test_house_temperature").state == "18.4"
+    # Pushes must not keep postponing the poll.
+    assert entry.runtime_data._unsub_refresh is next_poll
+
+
+async def test_connection_is_closed_on_unload_and_on_stop(
+    hass: HomeAssistant, console: FakeConsole
+) -> None:
+    entry = await setup_entry(hass)
+    assert len(console.open) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert console.open == []
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(console.open) == 1
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+    assert console.open == []
+
+
 async def test_config_flow_creates_entry(
     hass: HomeAssistant, console: FakeConsole
 ) -> None:
@@ -134,6 +232,7 @@ async def test_config_flow_creates_entry(
     assert result["title"] == "Test House"
     assert result["data"] == USER_INPUT
     assert result["result"].unique_id == SYSTEM_ID
+    assert len(console.open) == 1  # the entry's; the flow closed its own
 
 
 async def test_config_flow_updates_address_of_existing_entry(
@@ -167,22 +266,56 @@ async def test_config_flow_cannot_connect(
     assert result["errors"] == {"base": "cannot_connect"}
 
 
+async def test_reconfigure(hass: HomeAssistant, console: FakeConsole) -> None:
+    entry = await setup_entry(hass)
+    new_address = {CONF_HOST: "192.0.2.99", CONF_PORT: 7031}
+
+    async def reconfigure():
+        result = await entry.start_reconfigure_flow(hass)
+        assert (result["type"], result["errors"]) == (FlowResultType.FORM, {})
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], new_address
+        )
+        await hass.async_block_till_done()
+        return result
+
+    console.info = info_data(system_id="87654321")
+    result = await reconfigure()
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "wrong_console")
+    assert entry.data == USER_INPUT
+
+    console.info = info_data()
+    console.refuse = 2
+    result = await reconfigure()
+    assert result["errors"] == {"base": "cannot_connect"}
+    hass.config_entries.flow.async_abort(result["flow_id"])
+
+    result = await reconfigure()
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data == new_address
+    assert entry.state is ConfigEntryState.LOADED
+    assert len(console.open) == 1
+
+
 async def test_diagnostics_redact_identifying_details(
     hass: HomeAssistant, console: FakeConsole
 ) -> None:
+    console.info = info_data(password="hunter22")
     entry = await setup_entry(hass)
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
 
-    assert diagnostics["system"]["firmware_version"] == "ZT3_316"
+    assert diagnostics["system"]["firmware_version"] == "2.0.0.2"
     assert diagnostics["system"]["temperature"] == 23.5
     assert diagnostics["zones"][2] == {
         "number": 2,
-        "name": "Master Bed",
+        "name": "**REDACTED**",
         "power": "ON",
         "percentage": 50,
         "turbo_supported": False,
         "spill_active": False,
         "temperature": 21.2,
+        "position": 0,
     }
     assert sorted(diagnostics["raw_responses"]) == [
         "group_names",
@@ -192,6 +325,13 @@ async def test_diagnostics_redact_identifying_details(
     assert diagnostics["raw_responses"]["group_status"].startswith("21000000" "0008" "0005")
 
     dumped = repr(diagnostics)
-    for secret in ("12345678", "Test House", "Cool Air", "0400000000"):
+    for secret in (
+        "12345678",
+        "Test House",
+        "hunter22",
+        "Cool Air",
+        "0400000000",
+        *ZONE_NAMES.values(),
+    ):
         assert secret not in dumped
         assert secret.encode().hex() not in dumped

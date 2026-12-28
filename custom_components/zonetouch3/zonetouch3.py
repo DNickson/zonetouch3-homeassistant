@@ -13,12 +13,15 @@ Implements the "ZoneTouch 3 Communication Protocol V1.0":
 - The extended message 0xFF 0xF0 is not documented; it is what the official
   app uses to fetch system information and the console temperature. The
   field offsets below were reverse engineered from captures.
+- The console sends its replies to every connected client, not only to the one
+  that asked, and sends some messages on its own: group status when a zone
+  changes and console temperature (0x2B, not documented) when it changes.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 import logging
@@ -42,6 +45,7 @@ TYPE_EXTENDED = 0x1F
 
 SUBTYPE_GROUP_CONTROL = 0x20
 SUBTYPE_GROUP_STATUS = 0x21
+SUBTYPE_TEMPERATURE = 0x2B
 EXTENDED_GROUP_NAMES = b"\xff\x13"
 EXTENDED_SYSTEM_INFO = b"\xff\xf0"
 
@@ -53,11 +57,15 @@ KEEP_PERCENTAGE = 0xFF
 # Offsets into the 0xFF 0xF0 response data (reverse engineered).
 _INFO_SYSTEM_ID = (2, 8)
 _INFO_SYSTEM_NAME = (10, 16)
+_INFO_PASSWORD = (28, 8)  # app password, in clear text; blank when not set
 _INFO_INSTALLER = (36, 10)
 _INFO_INSTALLER_PHONE = (46, 12)
 _INFO_CONSOLE_TEMP = (58, 2)  # value is temperature * 10 + 500
-_INFO_FIRMWARE_VERSION = (69, 7)
-_INFO_CONSOLE_VERSION = (85, 7)
+# From here on the message has no fixed offsets. First come five strings, each
+# preceded by its length: hardware, firmware, boot and console version, and the
+# console's hardware ID.
+_INFO_STRINGS = 60
+_INFO_STRING_COUNT = 5
 
 # Temperatures are sent as temperature * 10 + 500.
 _TEMP_OFFSET = 500
@@ -70,7 +78,6 @@ RESPONSE_SYSTEM_INFO = "system_info"
 
 _MAX_DATA_LENGTH = 4096
 _MAX_HEADER_SEARCH = 256
-_MAX_FRAME_SKIP = 8
 
 
 class ZoneTouch3Error(Exception):
@@ -109,11 +116,14 @@ class ZoneStatus:
 
     number: int
     power: PowerState
-    percentage: int
+    percentage: int  # what the zone is set to
     turbo_supported: bool
     spill_active: bool
     name: str = ""
     temperature: float | None = None  # None when the zone has no sensor
+    # Where the damper is right now: follows ``percentage`` with a delay while
+    # it moves, and goes to 0 when the zone is off.
+    position: int | None = None
 
     @property
     def is_on(self) -> bool:
@@ -211,6 +221,17 @@ def _is_group_names(msg_type: int, data: bytes) -> bool:
 
 def _is_system_info(msg_type: int, data: bytes) -> bool:
     return msg_type == TYPE_EXTENDED and data[:2] == EXTENDED_SYSTEM_INFO
+
+
+def _is_temperature(msg_type: int, data: bytes) -> bool:
+    return msg_type == TYPE_CONTROL and data[:1] == bytes((SUBTYPE_TEMPERATURE,))
+
+
+_RESPONSE_KINDS: dict[str, Callable[[int, bytes], bool]] = {
+    RESPONSE_GROUP_STATUS: _is_group_status,
+    RESPONSE_GROUP_NAMES: _is_group_names,
+    RESPONSE_SYSTEM_INFO: _is_system_info,
+}
 
 
 class _FrameReader:
@@ -339,6 +360,9 @@ def _parse_group_status(data: bytes) -> dict[int, ZoneStatus]:
             turbo_supported=bool(group[6] >> 7) if each_length >= 7 else False,
             spill_active=bool((group[6] >> 1) & 1) if each_length >= 7 else False,
             temperature=_zone_temperature(group),
+            # Not in the spec; seen moving between the old and the new
+            # percentage in captures of a live system.
+            position=group[3] & 0x7F if each_length >= 4 else None,
         )
         offset += each_length
     return zones
@@ -359,6 +383,14 @@ def _zone_temperature(group: bytes) -> float | None:
     return (raw - _TEMP_OFFSET) / 10
 
 
+def _parse_temperature(data: bytes) -> float | None:
+    """Console temperature from an unsolicited 0x2B message."""
+    # Header as in group status, then one record: 0x9F 0xFF, temperature (2).
+    if len(data) < 12 or data[8] != 0x9F:
+        return None
+    return (int.from_bytes(data[10:12], "big") - _TEMP_OFFSET) / 10
+
+
 def _decode_text(raw: bytes) -> str:
     return raw.split(b"\x00")[0].decode("utf-8", errors="replace").strip()
 
@@ -377,6 +409,19 @@ def _parse_group_names(data: bytes) -> dict[int, str]:
     return names
 
 
+def _info_strings(data: bytes) -> list[tuple[int, int]]:
+    """(offset, length) of the length-prefixed strings in a system info message."""
+    strings: list[tuple[int, int]] = []
+    offset = _INFO_STRINGS
+    while len(strings) < _INFO_STRING_COUNT and offset < len(data):
+        length = data[offset]
+        if offset + 1 + length > len(data):
+            break
+        strings.append((offset + 1, length))
+        offset += 1 + length
+    return strings
+
+
 def _parse_system_info(data: bytes) -> SystemInfo:
     """Parse the undocumented system information (0xFF 0xF0) message."""
 
@@ -387,38 +432,178 @@ def _parse_system_info(data: bytes) -> SystemInfo:
     raw_temp = int.from_bytes(
         data[raw_temp_offset : raw_temp_offset + raw_temp_length], "big"
     )
+    strings = [text(*string) for string in _info_strings(data)]
+    strings += [""] * (_INFO_STRING_COUNT - len(strings))
+    _hardware, firmware, _boot, console, _console_id = strings
     return SystemInfo(
         system_id=text(*_INFO_SYSTEM_ID),
         name=text(*_INFO_SYSTEM_NAME),
         installer=text(*_INFO_INSTALLER),
         installer_phone=text(*_INFO_INSTALLER_PHONE),
-        firmware_version=text(*_INFO_FIRMWARE_VERSION),
-        console_version=text(*_INFO_CONSOLE_VERSION),
+        firmware_version=firmware,
+        console_version=console,
         temperature=(raw_temp - _TEMP_OFFSET) / 10 if raw_temp else None,
     )
 
 
-def redact_system_info(data: bytes) -> bytes:
-    """Blank the identifying text fields of a raw system information message.
+def _blank(out: bytearray, offset: int, length: int) -> None:
+    end = min(offset + length, len(out))
+    if end > offset:
+        out[offset:end] = b"*" * (end - offset)
 
-    Used when the raw message is exported for debugging. Only the fields this
-    module knows about are blanked; the rest of the message is undocumented.
-    """
+
+def _redact_system_info(data: bytes) -> bytes:
     out = bytearray(data)
-    for offset, length in (
+    for field_ in (
         _INFO_SYSTEM_ID,
         _INFO_SYSTEM_NAME,
+        _INFO_PASSWORD,
         _INFO_INSTALLER,
         _INFO_INSTALLER_PHONE,
     ):
-        end = min(offset + length, len(out))
-        if end > offset:
-            out[offset:end] = b"*" * (end - offset)
+        _blank(out, *field_)
+
+    strings = _info_strings(data)
+    if len(strings) < _INFO_STRING_COUNT:
+        # Not laid out as expected, so there is no telling what is where.
+        _blank(out, _INFO_STRINGS, len(out))
+        return bytes(out)
+    _blank(out, *strings[-1])  # console hardware ID
+
+    # The zones follow: count, record length, name length, 0, then the records
+    # with the name at the end of each. After them come the schedules and
+    # favourites, whose names are chosen by the user too. Their layout is only
+    # partly known, so blank anything there that looks like text.
+    offset = sum(strings[-1])
+    if offset + 4 <= len(data):
+        count, each_length, name_length = data[offset : offset + 3]
+        offset += 4
+        for _ in range(count):
+            offset += each_length
+            _blank(out, max(offset - name_length, 0), name_length)
+    run = offset
+    for index in range(offset, len(data) + 1):
+        if index == len(data) or data[index] < 0x20 or data[index] == 0x7F:
+            if index - run >= 3:
+                _blank(out, run, index - run)
+            run = index + 1
     return bytes(out)
 
 
+def _redact_group_names(data: bytes) -> bytes:
+    out = bytearray(data)
+    entry_length = 1 + (data[2] if len(data) > 2 else 0)
+    for offset in range(3, len(out), entry_length):
+        _blank(out, offset + 1, entry_length - 1)
+    return bytes(out)
+
+
+def redact_response(kind: str, data: bytes) -> bytes:
+    """Blank passwords, names and identifiers in the data of a raw response.
+
+    Used wherever a raw message leaves the integration (diagnostics and debug
+    logs). The length and the documented fields that are not text stay as they
+    were, so the result can still be used to debug parsing.
+    """
+    if kind == RESPONSE_SYSTEM_INFO:
+        return _redact_system_info(data)
+    if kind == RESPONSE_GROUP_NAMES:
+        return _redact_group_names(data)
+    return data
+
+
+def _describe(err: BaseException, timeout: float) -> str:
+    """Readable reason for a connection error; several of them have no text."""
+    if isinstance(err, TimeoutError) and not str(err):
+        return f"timed out after {timeout:g} seconds"
+    if isinstance(err, asyncio.IncompleteReadError):
+        return "connection closed by the console"
+    return str(err) or type(err).__name__
+
+
+class _Connection:
+    """An open connection, read continuously by a background task."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        on_frame: Callable[[int, bytes], None],
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._on_frame = on_frame
+        self._matches: Callable[[int, bytes], bool] | None = None
+        self._response: asyncio.Future[bytes] | None = None
+        self._error: Exception | None = None  # why reading stopped
+        self._task = asyncio.create_task(self._read(), name="zonetouch3 reader")
+
+    @property
+    def is_open(self) -> bool:
+        return self._error is None and not self._task.done()
+
+    async def _read(self) -> None:
+        try:
+            while True:
+                _, msg_type, data = await _read_frame(self._reader)
+                # Before resolving the request, so that whoever is waiting for
+                # it finds everything received up to now already processed.
+                self._on_frame(msg_type, data)
+                if (
+                    self._response is not None
+                    and not self._response.done()
+                    and self._matches is not None
+                    and self._matches(msg_type, data)
+                ):
+                    self._response.set_result(data)
+        except (ZoneTouch3Error, asyncio.IncompleteReadError, OSError) as err:
+            self._fail(err)
+
+    def _fail(self, err: Exception) -> None:
+        self._error = err
+        if self._response is not None and not self._response.done():
+            self._response.set_exception(err)
+
+    async def request(
+        self, request: bytes, matches: Callable[[int, bytes], bool], timeout: float
+    ) -> bytes:
+        """Send a request and return the data of the first matching message."""
+        if self._error is not None:
+            raise self._error
+        self._matches = matches
+        self._response = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(timeout):
+                self._writer.write(request)
+                await self._writer.drain()
+                return await self._response
+        finally:
+            # Also marks an error nobody got to wait for as retrieved.
+            if self._response.done() and not self._response.cancelled():
+                self._response.exception()
+            self._response = self._matches = None
+
+    async def close(self, timeout: float) -> None:
+        self._fail(ConnectionAbortedError("connection closed"))
+        self._task.cancel()
+        await asyncio.wait([self._task])
+        # Bounded, because this can run while holding the client's lock: a
+        # close that never completes would block every later poll and command.
+        try:
+            self._writer.close()
+            await asyncio.wait_for(self._writer.wait_closed(), timeout)
+        except TimeoutError:
+            self._writer.transport.abort()
+        except OSError:
+            pass
+
+
 class ZoneTouch3Client:
-    """Client that opens a short-lived TCP connection per operation."""
+    """Client that keeps one TCP connection to the console open.
+
+    The connection is opened when it is first needed and again whenever it was
+    lost. Call ``async_close`` when done.
+    """
 
     def __init__(
         self,
@@ -431,12 +616,18 @@ class ZoneTouch3Client:
         self._port = port
         self._timeout = timeout
         self._lock = asyncio.Lock()
+        self._connection: _Connection | None = None
+        self._closed = False
         self._names_refresh_interval = names_refresh_interval
         self._names: dict[int, str] = {}
         self._names_zones: frozenset[int] | None = None  # zones the names are for
         self._names_expire = 0.0
-        # Data section of the most recent response of each kind, for debugging.
+        # Data section of the most recent message of each kind.
         self.last_responses: dict[str, bytes] = {}
+        # Called with what the console reports without being asked. Zones come
+        # without their names, which are not part of a group status message.
+        self.on_zones: Callable[[dict[int, ZoneStatus]], None] | None = None
+        self.on_temperature: Callable[[float], None] | None = None
 
     async def async_get_state(self) -> ZoneTouchState:
         """Fetch zone status and system information, plus zone names if due.
@@ -445,46 +636,31 @@ class ZoneTouch3Client:
         or the cache is older than the refresh interval: the console stops
         responding when it is sent too many requests, and names rarely change.
         """
-        async with self._lock:
-            reader, writer = await self._open()
-            try:
-                zones = _parse_group_status(
-                    await self._exchange(
-                        reader,
-                        writer,
-                        _STATUS_REQUEST,
-                        _is_group_status,
-                        RESPONSE_GROUP_STATUS,
-                    )
-                )
-                if self._names_due(zones):
-                    self._names = _parse_group_names(
-                        await self._exchange(
-                            reader,
-                            writer,
-                            _NAMES_REQUEST,
-                            _is_group_names,
-                            RESPONSE_GROUP_NAMES,
-                        )
-                    )
-                    self._names_zones = frozenset(zones)
-                    self._names_expire = time.monotonic() + self._names_refresh_interval
-                system = _parse_system_info(
-                    await self._exchange(
-                        reader,
-                        writer,
-                        _INFO_REQUEST,
-                        _is_system_info,
-                        RESPONSE_SYSTEM_INFO,
-                    )
-                )
-            finally:
-                await self._close(writer)
+        return await self._run(self._get_state)
 
+    async def _get_state(self, connection: _Connection) -> ZoneTouchState:
+        await self._exchange(connection, _STATUS_REQUEST, _is_group_status)
+        if self._names_due(self._latest_zones()):
+            names = _parse_group_names(
+                await self._exchange(connection, _NAMES_REQUEST, _is_group_names)
+            )
+            self._names = names
+            self._names_zones = frozenset(self._latest_zones())
+            self._names_expire = time.monotonic() + self._names_refresh_interval
+        system = _parse_system_info(
+            await self._exchange(connection, _INFO_REQUEST, _is_system_info)
+        )
+
+        # A zone may have changed while waiting for the other responses, so
+        # use the latest status rather than the one that was asked for.
+        zones = self._latest_zones()
         for number, name in self._names.items():
             if number in zones:
                 zones[number].name = name
         return ZoneTouchState(system=system, zones=zones)
+
+    def _latest_zones(self) -> dict[int, ZoneStatus]:
+        return _parse_group_status(self.last_responses[RESPONSE_GROUP_STATUS])
 
     def _names_due(self, zones: dict[int, ZoneStatus]) -> bool:
         return (
@@ -507,76 +683,113 @@ class ZoneTouch3Client:
         request = build_message(
             ADDRESS_CONTROL, TYPE_CONTROL, _group_control_data(zone, power, percentage)
         )
-        async with self._lock:
-            reader, writer = await self._open()
-            try:
-                return _parse_group_status(
-                    await self._exchange(
-                        reader,
-                        writer,
-                        request,
-                        _is_group_status,
-                        RESPONSE_GROUP_STATUS,
-                    )
-                )
-            finally:
-                await self._close(writer)
 
-    async def _open(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        async def control(connection: _Connection) -> dict[int, ZoneStatus]:
+            await self._exchange(connection, request, _is_group_status)
+            return self._latest_zones()
+
+        # Sending a command again is harmless, except for the one that steps.
+        return await self._run(control, retry=power is not PowerCommand.NEXT)
+
+    async def async_close(self) -> None:
+        """Close the connection for good."""
+        self._closed = True
+        await self._disconnect()
+
+    async def _run[T](
+        self,
+        operation: Callable[[_Connection], Awaitable[T]],
+        *,
+        retry: bool = True,
+    ) -> T:
+        """Run an operation, once more on a new connection if it fails.
+
+        A connection that broke since it was last used only shows when it is
+        used again, and the console now and then does not answer.
+        """
+        async with self._lock:
+            try:
+                return await self._attempt(operation)
+            except ZoneTouch3Error as err:
+                if not retry or self._closed:
+                    raise
+                _LOGGER.debug("Trying again on a new connection: %s", err)
+            return await self._attempt(operation)
+
+    async def _attempt[T](
+        self, operation: Callable[[_Connection], Awaitable[T]]
+    ) -> T:
         try:
-            return await asyncio.wait_for(
+            if self._connection is None or not self._connection.is_open:
+                await self._disconnect()
+                self._connection = await self._connect()
+            return await operation(self._connection)
+        except ZoneTouch3Error:
+            # Start clean next time, so that a late response to this request
+            # is not taken for the response to another one.
+            await self._disconnect()
+            raise
+
+    async def _connect(self) -> _Connection:
+        if self._closed:
+            raise ZoneTouch3ConnectionError("The client has been closed")
+        try:
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self._host, self._port), self._timeout
             )
         except (OSError, TimeoutError) as err:
             raise ZoneTouch3ConnectionError(
-                f"Could not connect to {self._host}:{self._port}: {err}"
+                f"Could not connect to {self._host}:{self._port}: "
+                f"{_describe(err, self._timeout)}"
             ) from err
+        connection = _Connection(reader, writer, self._handle_frame)
+        if self._closed:  # closed while connecting
+            await connection.close(self._timeout)
+            raise ZoneTouch3ConnectionError("The client has been closed")
+        return connection
 
-    async def _close(self, writer: asyncio.StreamWriter) -> None:
-        # Bounded, because this runs while holding the lock: a close that
-        # never completes would otherwise block every later poll and command.
-        try:
-            writer.close()
-            await asyncio.wait_for(writer.wait_closed(), self._timeout)
-        except TimeoutError:
-            writer.transport.abort()
-        except OSError:
-            pass
+    async def _disconnect(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            await connection.close(self._timeout)
 
     async def _exchange(
         self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
+        connection: _Connection,
         request: bytes,
         matches: Callable[[int, bytes], bool],
-        kind: str,
     ) -> bytes:
-        """Send a request and return the data of the first matching response.
-
-        The device sends group status messages on its own whenever a zone
-        changes (e.g. from the wall console), so unrelated frames may arrive
-        before the response we are waiting for; those are skipped.
-        """
         try:
-            writer.write(request)
-            await asyncio.wait_for(writer.drain(), self._timeout)
-            skipped: list[str] = []
-            for _ in range(_MAX_FRAME_SKIP):
-                _, msg_type, data = await asyncio.wait_for(
-                    _read_frame(reader), self._timeout
-                )
-                _LOGGER.debug(
-                    "Received frame type 0x%02X data=%s", msg_type, data.hex()
-                )
-                if matches(msg_type, data):
-                    self.last_responses[kind] = data
-                    return data
-                skipped.append(f"type=0x{msg_type:02X} data={data.hex()}")
-            raise ZoneTouch3ProtocolError(
-                f"No matching response to {request.hex()}; "
-                f"received: {'; '.join(skipped)}"
-            )
+            return await connection.request(request, matches, self._timeout)
         except (asyncio.IncompleteReadError, TimeoutError, OSError) as err:
             raise ZoneTouch3ConnectionError(
-                f"Communication with {self._host}:{self._port} failed: {err}"
+                f"Communication with {self._host}:{self._port} failed: "
+                f"{_describe(err, self._timeout)}"
             ) from err
+
+    def _handle_frame(self, msg_type: int, data: bytes) -> None:
+        """Process a message from the console, whether it was asked for or not."""
+        kind = None
+        for candidate, matches in _RESPONSE_KINDS.items():
+            if matches(msg_type, data):
+                kind = candidate
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Received frame type 0x%02X data=%s",
+                msg_type,
+                (redact_response(kind, data) if kind else data).hex(),
+            )
+        if kind is not None:
+            self.last_responses[kind] = data
+
+        if kind == RESPONSE_GROUP_STATUS and self.on_zones is not None:
+            try:
+                zones = _parse_group_status(data)
+            except ZoneTouch3ProtocolError as err:
+                _LOGGER.debug("Ignoring group status: %s", err)
+            else:
+                self.on_zones(zones)
+        elif _is_temperature(msg_type, data) and self.on_temperature is not None:
+            temperature = _parse_temperature(data)
+            if temperature is not None:
+                self.on_temperature(temperature)

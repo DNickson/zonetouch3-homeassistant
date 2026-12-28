@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
 from .common import (
+    CONSOLE_ID,
+    SCHEDULE_NAME,
     ZONE_NAMES,
     FakeConsole,
     info_data,
     names_data,
     status_data,
     status_frame,
+    temperature_frame,
     zone_record,
     zt,
 )
@@ -155,6 +159,14 @@ def test_parse_group_status_zone_temperature() -> None:
     assert zones[4].temperature == 23.5
 
 
+def test_parse_group_status_damper_position() -> None:
+    zones = zt._parse_group_status(
+        status_data([zone_record(0, percentage=60, position=85), zone_record(1)])
+    )
+    assert (zones[0].percentage, zones[0].position) == (60, 85)
+    assert zones[1].position == 0
+
+
 def test_parse_group_status_prefers_firmware_order_when_ambiguous() -> None:
     """Five 8-byte records also divide into eight 5-byte records.
 
@@ -178,6 +190,7 @@ def test_parse_group_status_short_records() -> None:
     zones = zt._parse_group_status(status_data(records))
     assert [zones[n].percentage for n in range(3)] == [40, 40, 40]
     assert zones[0].temperature is None and not zones[0].turbo_supported
+    assert zones[0].position is None
 
 
 def test_parse_group_status_no_zones() -> None:
@@ -214,25 +227,67 @@ def test_parse_system_info() -> None:
         name="Test House",
         installer="Cool Air",
         installer_phone="0400000000",
-        firmware_version="ZT3_316",
-        console_version="ZT3_123",
+        firmware_version="2.0.0.2",
+        console_version="1.0.0.6",
         temperature=23.5,
     )
+
+
+@pytest.mark.parametrize(
+    "versions",
+    [
+        {"firmware": "2.0.0.12", "console": "1.0.0.6"},
+        {"firmware": "2.10.0.12", "console": "1.0.0.16", "hardware": "2.1.0.10"},
+        {"firmware": "2.1", "console": "1.1"},
+    ],
+)
+def test_parse_system_info_versions_of_any_length(versions: dict[str, str]) -> None:
+    info = zt._parse_system_info(info_data(**versions))
+    assert info.firmware_version == versions["firmware"]
+    assert info.console_version == versions["console"]
 
 
 def test_parse_system_info_tolerates_short_message() -> None:
     assert zt._parse_system_info(b"\xff\xf0") == zt.SystemInfo()
 
 
-def test_redact_system_info_blanks_identifying_fields_only() -> None:
-    data = info_data()
-    redacted = zt.redact_system_info(data)
+def test_redact_system_info() -> None:
+    data = info_data(password="hunter22", firmware="2.0.0.12")
+    redacted = zt.redact_response(zt.RESPONSE_SYSTEM_INFO, data)
     assert len(redacted) == len(data)
-    for secret in (b"12345678", b"Test House", b"Cool Air", b"0400000000"):
-        assert secret not in redacted
+    for secret in (
+        "12345678",
+        "Test House",
+        "hunter22",
+        "Cool Air",
+        "0400000000",
+        CONSOLE_ID,
+        SCHEDULE_NAME,
+        *ZONE_NAMES.values(),
+    ):
+        assert secret.encode() in data
+        assert secret.encode() not in redacted
     info = zt._parse_system_info(redacted)
-    assert (info.temperature, info.firmware_version) == (23.5, "ZT3_316")
-    assert zt.redact_system_info(b"\xff\xf0\x01") == b"\xff\xf0*"
+    assert (info.temperature, info.firmware_version) == (23.5, "2.0.0.12")
+    # Zone records are kept apart from the name.
+    assert bytes((0x42, 50, 0, 50)) in redacted
+
+
+def test_redact_system_info_with_unexpected_layout() -> None:
+    redact = zt.redact_response
+    assert redact(zt.RESPONSE_SYSTEM_INFO, b"\xff\xf0\x01") == b"\xff\xf0*"
+    data = info_data()[:60] + b"\xffnot a length-prefixed string"
+    assert set(redact(zt.RESPONSE_SYSTEM_INFO, data)[60:]) == set(b"*")
+    data = info_data()[:-20]  # cut off
+    assert len(redact(zt.RESPONSE_SYSTEM_INFO, data)) == len(data)
+
+
+def test_redact_group_names() -> None:
+    data = names_data(ZONE_NAMES)
+    redacted = zt.redact_response(zt.RESPONSE_GROUP_NAMES, data)
+    assert sorted(zt._parse_group_names(redacted)) == sorted(ZONE_NAMES)
+    assert set(zt._parse_group_names(redacted).values()) == {"*" * 12}
+    assert zt.redact_response(zt.RESPONSE_GROUP_NAMES, b"\xff\x13") == b"\xff\x13"
 
 
 def test_group_control_data() -> None:
@@ -305,23 +360,63 @@ def test_zone_names_are_refreshed_when_zones_change(console: FakeConsole) -> Non
 def test_unsolicited_frames_are_skipped(console: FakeConsole) -> None:
     async def run():
         client = zt.ZoneTouch3Client("console")
-        await client.async_get_state()
-        # A status push arrives just before the system information response.
-        console.unsolicited = [status_frame([zone_record(0)])] * 3
+        console.unsolicited[zt._INFO_REQUEST] = [
+            *[status_frame([zone_record(0)])] * 20,
+            temperature_frame(700),
+        ]
         return await client.async_get_state()
 
     assert asyncio.run(run()).system.name == "Test House"
 
 
-def test_set_zone(console: FakeConsole) -> None:
-    client = zt.ZoneTouch3Client("console")
-    zones = asyncio.run(client.async_set_zone(2, zt.PowerCommand.OFF))
-    assert zones[2].power is zt.PowerState.OFF
+def test_zone_changed_during_a_poll_is_not_lost(console: FakeConsole) -> None:
+    """The latest status counts, not the one the poll asked for."""
+    changed = [zone_record(n, percentage=80) for n in ZONE_NAMES]
+    console.unsolicited[zt._INFO_REQUEST] = [status_frame(changed)]
+    state = asyncio.run(zt.ZoneTouch3Client("console").async_get_state())
+    assert {zone.percentage for zone in state.zones.values()} == {80}
+    assert state.zones[0].name == "Living"
 
-    zones = asyncio.run(client.async_set_zone(2, zt.PowerCommand.ON, 35))
-    assert (zones[2].power, zones[2].percentage) == (zt.PowerState.ON, 35)
+
+def test_pushes_are_passed_on(console: FakeConsole) -> None:
+    async def run():
+        client = zt.ZoneTouch3Client("console")
+        await client.async_get_state()
+        zones, temperatures = [], []
+        client.on_zones, client.on_temperature = zones.append, temperatures.append
+        console.push(status_frame([zone_record(3, percentage=15)]))
+        console.push(control_frame(bytes.fromhex("2100")))  # unusable, ignored
+        console.push(temperature_frame(684))
+        await asyncio.sleep(0.01)
+        assert [z[3].percentage for z in zones] == [15]
+        assert temperatures == [18.4]
+
+    asyncio.run(run())
+
+
+def test_debug_log_is_redacted(
+    console: FakeConsole, caplog: pytest.LogCaptureFixture
+) -> None:
+    console.info = info_data(password="hunter22")
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(zt.ZoneTouch3Client("console").async_get_state())
+    assert "Received frame type 0x1F data=fff0" in caplog.text
+    for secret in ("hunter22", "Test House", "Living"):
+        assert secret.encode().hex() not in caplog.text
+
+
+def test_set_zone(console: FakeConsole) -> None:
+    async def run():
+        client = zt.ZoneTouch3Client("console")
+        zones = await client.async_set_zone(2, zt.PowerCommand.OFF)
+        assert zones[2].power is zt.PowerState.OFF
+
+        zones = await client.async_set_zone(2, zt.PowerCommand.ON, 35)
+        assert (zones[2].power, zones[2].percentage) == (zt.PowerState.ON, 35)
+
+    asyncio.run(run())
     assert console.controls[-1][8:11] == bytes((2, 0x83, 35))
-    assert console.connections == 2
+    assert console.connections == 1
 
 
 @pytest.mark.parametrize(("zone", "percentage"), [(16, None), (-1, None), (0, 101)])
@@ -349,19 +444,101 @@ def test_last_responses_are_kept_for_diagnostics(console: FakeConsole) -> None:
     }
 
 
-def test_connection_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def refuse(host: str, port: int):
-        raise ConnectionRefusedError("refused")
+# --- connection --------------------------------------------------------------
 
-    monkeypatch.setattr(zt.asyncio, "open_connection", refuse)
-    with pytest.raises(zt.ZoneTouch3ConnectionError, match="Could not connect"):
+
+def test_connection_is_kept_open(console: FakeConsole) -> None:
+    async def run():
+        client = zt.ZoneTouch3Client("console")
+        for _ in range(3):
+            await client.async_get_state()
+        await client.async_set_zone(0, zt.PowerCommand.OFF)
+        assert (console.connections, len(console.open)) == (1, 1)
+        await client.async_close()
+        assert console.open == []
+
+    asyncio.run(run())
+
+
+def test_reconnects_when_the_console_closed_the_connection(
+    console: FakeConsole,
+) -> None:
+    async def run():
+        client = zt.ZoneTouch3Client("console")
+        await client.async_get_state()
+        console.drop()
+        await asyncio.sleep(0)
+        return await client.async_get_state()
+
+    assert asyncio.run(run()).system.name == "Test House"
+    assert console.connections == 2
+
+
+def test_retries_once_when_there_is_no_answer(console: FakeConsole) -> None:
+    async def run():
+        client = zt.ZoneTouch3Client("console", timeout=0.05)
+        console.ignore = 1
+        await client.async_get_state()
+        console.ignore = 1
+        return await client.async_set_zone(2, zt.PowerCommand.ON, 35)
+
+    assert asyncio.run(run())[2].percentage == 35
+    assert console.connections == 3
+    assert [control[8:11] for control in console.controls] == [bytes((2, 0x83, 35))] * 2
+
+
+def test_step_command_is_not_sent_twice(console: FakeConsole) -> None:
+    console.ignore = 1
+    client = zt.ZoneTouch3Client("console", timeout=0.05)
+    with pytest.raises(zt.ZoneTouch3ConnectionError):
+        asyncio.run(client.async_set_zone(2, zt.PowerCommand.NEXT))
+    assert len(console.controls) == 1
+
+
+def test_connection_refused(console: FakeConsole) -> None:
+    console.refuse = 2
+    with pytest.raises(zt.ZoneTouch3ConnectionError, match="not connect.*: refused"):
         asyncio.run(zt.ZoneTouch3Client("console").async_get_state())
+    assert console.refuse == 0
 
 
 def test_no_response_times_out(console: FakeConsole) -> None:
-    console.silent = True
-    with pytest.raises(zt.ZoneTouch3ConnectionError):
+    console.ignore = 2
+    with pytest.raises(
+        zt.ZoneTouch3ConnectionError, match="failed: timed out after 0.05 seconds"
+    ):
         asyncio.run(zt.ZoneTouch3Client("console", timeout=0.05).async_get_state())
+
+
+def test_connection_timeout_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def hang(host: str, port: int):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(zt.asyncio, "open_connection", hang)
+    with pytest.raises(
+        zt.ZoneTouch3ConnectionError, match="not connect.*: timed out after 0.05 seconds"
+    ):
+        asyncio.run(zt.ZoneTouch3Client("console", timeout=0.05).async_get_state())
+
+
+def test_something_else_answering_is_a_protocol_error(console: FakeConsole) -> None:
+    console.unsolicited[zt._STATUS_REQUEST] = [b"HTTP/1.1 400 Bad Request\r\n" * 20]
+
+    async def run():
+        client = zt.ZoneTouch3Client("console")
+        # Both attempts get the same treatment.
+        request, junk = next(iter(console.unsolicited.items()))
+        original = console.open_connection
+
+        async def open_connection(host: str, port: int):
+            console.unsolicited[request] = junk
+            return await original(host, port)
+
+        zt.asyncio.open_connection = open_connection
+        await client.async_get_state()
+
+    with pytest.raises(zt.ZoneTouch3ProtocolError, match="header not found"):
+        asyncio.run(run())
 
 
 def test_hung_close_does_not_block_later_requests(console: FakeConsole) -> None:
@@ -370,7 +547,25 @@ def test_hung_close_does_not_block_later_requests(console: FakeConsole) -> None:
     async def run():
         client = zt.ZoneTouch3Client("console", timeout=0.05)
         await client.async_get_state()
+        console.drop()
+        await asyncio.sleep(0)
         return await asyncio.wait_for(client.async_get_state(), 1)
 
     assert asyncio.run(run()).system.name == "Test House"
-    assert console.aborted == 2
+    assert console.aborted == 1
+
+
+def test_close_ends_a_request_in_progress_for_good(console: FakeConsole) -> None:
+    async def run():
+        client = zt.ZoneTouch3Client("console", timeout=30)
+        console.ignore = 1
+        poll = asyncio.create_task(client.async_get_state())
+        await asyncio.sleep(0.01)
+        await client.async_close()
+        with pytest.raises(zt.ZoneTouch3ConnectionError):
+            await asyncio.wait_for(poll, 1)
+        with pytest.raises(zt.ZoneTouch3ConnectionError, match="has been closed"):
+            await client.async_get_state()
+
+    asyncio.run(run())
+    assert (console.connections, console.open) == (1, [])

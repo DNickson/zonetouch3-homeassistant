@@ -30,6 +30,8 @@ SYSTEM_ID = "12345678"
 SYSTEM_NAME = "Test House"
 ZONE_NAMES = {0: "Living", 1: "Kitchen", 2: "Master Bed", 3: "Study", 4: "Guest"}
 NAME_LENGTH = 12
+CONSOLE_ID = "00AA11BB22CC33DD"
+SCHEDULE_NAME = "School run"
 
 
 def zone_record(
@@ -39,10 +41,11 @@ def zone_record(
     raw_temp: int = 500,
     flags: int = 0x00,
     last: int = 0x00,
+    position: int = 0,
 ) -> bytes:
     """One 8-byte group status record as sent by real firmware."""
     return (
-        bytes((power << 6 | number, percentage, 0, 0))
+        bytes((power << 6 | number, percentage, 0x9C, position))
         + raw_temp.to_bytes(2, "big")
         + bytes((flags, last))
     )
@@ -78,14 +81,17 @@ def info_data(
     *,
     system_id: str = SYSTEM_ID,
     name: str = SYSTEM_NAME,
+    password: str = "",
     installer: str = "Cool Air",
     phone: str = "0400000000",
     raw_temp: int = 735,
-    firmware: str = "ZT3_316",
-    console: str = "ZT3_123",
+    hardware: str = "2.1.0.0",
+    firmware: str = "2.0.0.2",
+    console: str = "1.0.0.6",
+    console_id: str = CONSOLE_ID,
 ) -> bytes:
-    """Data section of a system information message."""
-    out = bytearray(100)
+    """Data section of a system information message, laid out like a real one."""
+    out = bytearray(60)
     out[0:2] = zt.EXTENDED_SYSTEM_INFO
 
     def put(offset: int, value: bytes) -> None:
@@ -93,16 +99,33 @@ def info_data(
 
     put(2, system_id.encode())
     put(10, name.encode())
+    put(28, password.encode())
     put(36, installer.encode())
     put(46, phone.encode())
     put(58, raw_temp.to_bytes(2, "big"))
-    put(69, firmware.encode())
-    put(85, console.encode())
+    for text in (hardware, firmware, "0.0.0.0", console, console_id):
+        out.append(len(text))
+        out.extend(text.encode())
+    # Zones: count, record length, name length, 0, then the records.
+    out.extend((len(ZONE_NAMES), 10 + NAME_LENGTH, NAME_LENGTH, 0))
+    for number, zone in ZONE_NAMES.items():
+        out.extend((0x40 | number, 50, 0, 50, 0, 0, 0, 0, 1 << number, 0))
+        out.extend(zone.encode().ljust(NAME_LENGTH, b"\x00"))
+    # Schedules, in the same way.
+    out.extend((1, 24 + NAME_LENGTH, NAME_LENGTH, 0))
+    out.extend((0, 0x7F, 0x13) + (0,) * 9 + (7, 35, 150, 150, 10, 35) + (0,) * 6)
+    out.extend(SCHEDULE_NAME.encode().ljust(NAME_LENGTH, b"\x00"))
     return bytes(out)
 
 
 def status_frame(records: list[bytes]) -> bytes:
     return zt.build_message(zt.ADDRESS_CONTROL, zt.TYPE_CONTROL, status_data(records))
+
+
+def temperature_frame(raw_temp: int) -> bytes:
+    """The message the console sends when its temperature changes."""
+    data = bytes.fromhex("2b00000000040001" "9fff") + raw_temp.to_bytes(2, "big")
+    return zt.build_message(b"\xb0\x80", zt.TYPE_CONTROL, data)
 
 
 def _unstuff(data: bytes) -> bytes:
@@ -130,11 +153,26 @@ class FakeConsole:
         self.names = dict(ZONE_NAMES)
         self.info = info_data()
         self.requests: list[bytes] = []  # every frame written by the client
-        self.connections = 0
-        self.unsolicited: list[bytes] = []  # sent ahead of the next response
-        self.silent = False  # accept requests but never answer
+        self.connections = 0  # successful ones
+        self.open: list[asyncio.StreamReader] = []  # connections open right now
+        # Frames to send ahead of the response to a request, once.
+        self.unsolicited: dict[bytes, list[bytes]] = {}
+        self.refuse = 0  # number of connection attempts to refuse
+        self.ignore = 0  # number of requests to leave unanswered
+        self.gate: asyncio.Event | None = None  # holds back connecting
         self.hang_on_close = False
         self.aborted = 0
+
+    def push(self, frame: bytes) -> None:
+        """Send something to all clients without being asked."""
+        for reader in self.open:
+            reader.feed_data(frame)
+
+    def drop(self) -> None:
+        """Close all connections from the console's side."""
+        for reader in self.open:
+            reader.feed_eof()
+        self.open.clear()
 
     def count(self, request: bytes) -> int:
         return self.requests.count(request)
@@ -150,8 +188,14 @@ class FakeConsole:
         ]
 
     async def open_connection(self, host: str, port: int):
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.refuse:
+            self.refuse -= 1
+            raise ConnectionRefusedError("refused")
         self.connections += 1
         reader = asyncio.StreamReader()
+        self.open.append(reader)
         return reader, _FakeWriter(self, reader)
 
     def _status(self) -> bytes:
@@ -159,9 +203,10 @@ class FakeConsole:
 
     def respond(self, request: bytes) -> list[bytes]:
         self.requests.append(request)
-        if self.silent:
+        if self.ignore:
+            self.ignore -= 1
             return []
-        frames, self.unsolicited = self.unsolicited, []
+        frames = self.unsolicited.pop(request, [])
         if request == zt._STATUS_REQUEST:
             frames.append(self._status())
         elif request == zt._NAMES_REQUEST:
@@ -216,7 +261,8 @@ class _FakeWriter:
         return None
 
     def close(self) -> None:
-        return None
+        if self._reader in self._console.open:
+            self._console.open.remove(self._reader)
 
     async def wait_closed(self) -> None:
         if self._console.hang_on_close:
